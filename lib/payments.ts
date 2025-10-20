@@ -44,6 +44,7 @@ export const debit = async ({
   user,
   type = PaymentType.internal,
   rate = undefined,
+  asset,
 }) => {
   amount = parseInt(amount);
 
@@ -121,11 +122,13 @@ export const debit = async ({
     : 0;
 
   if (aid !== uid) ourfee = 0;
+  const balanceKey =
+    type === PaymentType.liquid ? `balance:${asset}:${aid}` : `balance:${aid}`;
   const frozenBalance =
-    !blacklisted || whitelisted ? 0 : await ga(`balance:${uid}`);
+    !blacklisted || whitelisted ? 0 : await ga(balanceKey);
 
   ourfee = await db.debit(
-    `balance:${aid}`,
+    balanceKey,
     `credit:${creditType}:${aid !== uid ? 0 : uid}`,
     t(user).insufficientFunds,
     amount || 0,
@@ -181,6 +184,7 @@ export const credit = async ({
   type = PaymentType.internal,
   aid = undefined,
   payment_hash = undefined,
+  asset,
 }) => {
   amount = parseInt(amount) || 0;
 
@@ -250,11 +254,15 @@ export const credit = async ({
     inv.settled = Date.now();
   }
 
-  let balanceKey = "balance";
+  let balanceKey = `balance${
+    type === PaymentType.liquid ? `:${asset}` : ""
+  }`;
   if ([PaymentType.bitcoin, PaymentType.liquid].includes(type)) {
     const [txid, vout] = ref.split(":").slice(-2);
     p.confirmed = false;
-    balanceKey = "pending";
+    balanceKey = `pending${
+      type === PaymentType.liquid ? `:${asset}` : ""
+    }`;
     await s(`payment:${txid}:${vout}`, id);
   } else {
     await s(`payment:${hash}`, id);
@@ -392,6 +400,7 @@ export const sendOnchain = async (params) => {
   const node =
     aid === user.id ? rpc(config[type]) : rpc({ ...config[type], wallet: aid });
   let { txid } = tx;
+  let asset;
 
   try {
     if (inflight[txid]) fail("payment in flight");
@@ -417,18 +426,18 @@ export const sendOnchain = async (params) => {
 
     if (type === PaymentType.liquid) {
       for (const {
-        asset,
+        asset: a,
         scriptPubKey: { address, type },
         value,
       } of tx.vout) {
-        if (asset !== config.liquid.btc) fail("only L-BTC supported");
         if (type === "fee") fee = sats(value);
         else {
           total += sats(value);
-
           if (address) {
             if ((await node.getAddressInfo(address)).ismine) {
               change += sats(value);
+            } else {
+              asset = a;
             }
           }
         }
@@ -467,6 +476,7 @@ export const sendOnchain = async (params) => {
       rate,
       user,
       type,
+      asset,
     });
 
     p.hex = hex;
@@ -598,6 +608,7 @@ export const sendInternal = async ({
   memo = undefined,
   recipient,
   sender,
+  asset,
 }) => {
   if (!invoice)
     invoice = await generate({
@@ -606,8 +617,8 @@ export const sendInternal = async ({
     });
 
   const { hash } = invoice;
-  const p = await debit({ hash, amount, memo, user: sender });
-  await credit({ hash, amount, memo, ref: sender.id });
+  const p = await debit({ hash, amount, memo, user: sender, asset });
+  await credit({ hash, amount, memo, ref: sender.id, asset });
 
   if (invoice.memo?.includes("9734")) {
     const { invoices } = await ln.listinvoices({ invstring: hash });
@@ -672,10 +683,15 @@ export const build = async ({
 
   const replaceable = false;
 
+  let { asset } = params;
+  if (type === PaymentType.liquid) {
+    if (!asset) asset = config.liquid.lbtc;
+  }
+
   let outs = [{ [address]: btc(amount) }];
 
   if (type === PaymentType.liquid)
-    outs = outs.map((o) => ({ ...o, asset: config.liquid.btc }));
+    outs = outs.map((o) => ({ ...o, asset }));
 
   let raw = await node.createRawTransaction([], outs, 0, replaceable);
 

@@ -1038,7 +1038,15 @@ export default {
     const { id } = req.user;
     const bitcoin = await g(`credit:bitcoin:${id}`);
     const lightning = await g(`credit:lightning:${id}`);
-    const liquid = await g(`credit:liquid:${id}`);
+    const liquid = {};
+    const nonAssetKeys = ['host', 'wallet', 'user', 'password', 'network', 'port'];
+    for (const asset in config.liquid) {
+      if (nonAssetKeys.includes(asset)) continue;
+      const balance = await g(`balance:${config.liquid[asset]}:${id}`);
+      if (balance > 0) {
+        liquid[asset] = balance;
+      }
+    }
     res.send({ bitcoin, lightning, liquid });
   },
 

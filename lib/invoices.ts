@@ -124,6 +124,7 @@ export const generate = async ({ invoice, user }) => {
     address_type ||= "blech32";
     hash = await lq.getNewAddress({ address_type });
     text = bip21(hash, invoice);
+    invoice.asset = invoice.asset || config.liquid.lbtc;
   } else if (type === PaymentType.internal) {
     hash = id;
   } else if (type === PaymentType.ecash) {

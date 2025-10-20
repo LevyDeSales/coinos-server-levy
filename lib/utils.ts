@@ -31,7 +31,7 @@ export const uniq = (a, k) => [...new Map(a.map((x) => [k(x), x])).values()];
 export const pick = (O, K) =>
   K.reduce((o, k) => (typeof O[k] !== "undefined" && (o[k] = O[k]), o), {});
 
-export const bip21 = (address, { amount, memo, tip, type }) => {
+export const bip21 = (address, { amount, memo, tip, type, asset }) => {
   if (!(amount || memo)) return address;
 
   const network = { liquid: "liquidnetwork", bitcoin: "bitcoin" }[type];
@@ -39,7 +39,7 @@ export const bip21 = (address, { amount, memo, tip, type }) => {
 
   if (amount) {
     url.append("amount", btc(amount + tip).toFixed(8));
-    if (type === "liquid") url.append("assetid", config.liquid.btc);
+    if (type === "liquid") url.append("assetid", asset || config.liquid.lbtc);
   }
 
   if (memo) url.append("message", memo);

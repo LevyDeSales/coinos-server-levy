@@ -442,9 +442,6 @@ export default {
 
       for (const { address, amount, asset, category, vout } of details) {
         if (!address) continue;
-        if (type === PaymentType.liquid && asset !== config.liquid.btc)
-          continue;
-
         if (category === "send") {
           const p = await getPayment(txid);
           if (!p) continue;
