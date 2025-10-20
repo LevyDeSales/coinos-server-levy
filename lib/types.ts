@@ -70,7 +70,7 @@ export interface Payment {
   confirmed: boolean;
   rate: number;
   currency: string;
-  type: PaymentType;
+  type: string; // PaymentType or extended types like "liquid:usdt"
   ref: string;
   tip?: number;
   created: number;

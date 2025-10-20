@@ -41,7 +41,7 @@ export default {
   async create(req, res) {
     const { body, user } = req;
 
-    let { amount, hash, fee, fund, memo, payreq } = body;
+    let { amount, hash, fee, fund, memo, payreq, type } = body;
     const balance = await g(`balance:${user.id}`);
 
     try {
@@ -68,7 +68,7 @@ export default {
       }
 
       if (!p) {
-        if (hash) {
+        if (hash && !type?.startsWith("liquid:")) {
           p = await sendInternal({
             invoice,
             amount,
@@ -87,6 +87,10 @@ export default {
           await db.incrBy(`fund:${fund}`, amount);
           await db.lPush(`fund:${fund}:payments`, p.id);
           l("funded fund", fund);
+        } else if (type?.startsWith("liquid:")) {
+          // Envio de tokens on-chain
+          if (config.liquid.network !== "mainnet") fail("Tokens desativados fora de mainnet");
+          p = await sendOnchain({ ...body, user });
         }
       }
 
@@ -163,10 +167,26 @@ export default {
     const incoming = payments.filter((p: any) => p.amount > 0).reduce(fn, {});
     const outgoing = payments.filter((p: any) => p.amount < 0).reduce(fn, {});
 
+    // Agrupamento adicional por asset (sem quebrar formato atual)
+    const groupedByAsset = payments.reduce((acc: any, p: any) => {
+      let key = "btc";
+      if (typeof p.type === "string" && p.type.startsWith("liquid:")) {
+        key = p.type.split(":")[1];
+      } else if (p.type === PaymentType.liquid) {
+        key = "lbtc";
+      }
+      if (!acc[key]) acc[key] = { count: 0, sats: 0, fiat: 0, tips: 0 };
+      acc[key].count += 1;
+      acc[key].sats += (p.amount || 0) + (p.tip || 0) - (p.fee || 0) - (p.ourfee || 0);
+      acc[key].tips += p.tip || 0;
+      acc[key].fiat += ((p.amount || 0) + ((p.amount > 0 ? p.tip : -p.tip) || 0) - (p.fee || 0) - (p.ourfee || 0)) * (p.rate || 0) / SATS;
+      return acc;
+    }, {});
+
     const { length: count } = payments;
     if (limit) payments = payments.slice(offset, offset + limit);
 
-    res.send({ payments, count, incoming, outgoing });
+    res.send({ payments, count, incoming, outgoing, groupedByAsset });
   },
 
   async get(req, res) {
@@ -442,8 +462,7 @@ export default {
 
       for (const { address, amount, asset, category, vout } of details) {
         if (!address) continue;
-        if (type === PaymentType.liquid && asset !== config.liquid.btc)
-          continue;
+        // Para Liquid, só processamos o asset que casa com a invoice mapeada para o endereço
 
         if (category === "send") {
           const p = await getPayment(txid);
@@ -467,11 +486,26 @@ export default {
           const invoice = await getInvoice(address);
           if (!hot && aid !== invoice?.aid) continue;
           if (sats(amount) < 500) continue;
+
+          // Para Liquid, checar se asset do output bate com o asset esperado pelo tipo da invoice
+          let creditType = type;
+          if (type === PaymentType.liquid) {
+            if (!invoice) continue;
+            const invType = invoice.type;
+            if (invType?.startsWith("liquid")) {
+              const expectedAssetId = (config.liquid.assets && invType.includes(":"))
+                ? config.liquid.assets[invType.split(":")[1]]
+                : config.liquid.btc;
+              if (asset !== expectedAssetId) continue; // asset errado: ignorar
+              creditType = invType;
+            }
+          }
+
           await credit({
             hash: address,
             amount: sats(amount),
             ref: `${txid}:${vout}`,
-            type,
+            type: creditType,
             aid,
           });
         } else if (confirmations >= 1) {
@@ -489,12 +523,22 @@ export default {
 
           l("confirming", id, p.id, p.amount);
 
+          // Ajusta chaves de pending/balance quando for token (liquid:<ticker>)
+          let pendingKey = `pending:${p.aid || p.uid}`;
+          let balanceKey = `balance:${p.aid || p.uid}`;
+          if (typeof p.type === "string" && p.type.startsWith("liquid:")) {
+            const ticker = p.type.split(":")[1];
+            const assetId = config.liquid.assets?.[ticker] || config.liquid.btc;
+            pendingKey = `pending:${assetId}:${p.aid || p.uid}`;
+            balanceKey = `balance:${assetId}:${p.aid || p.uid}`;
+          }
+
           await db
             .multi()
             .set(`invoice:${iid}`, JSON.stringify(invoice))
             .set(`payment:${p.id}`, JSON.stringify(p))
-            .decrBy(`pending:${p.aid || p.uid}`, p.amount)
-            .incrBy(`balance:${p.aid || p.uid}`, p.amount)
+            .decrBy(pendingKey, p.amount)
+            .incrBy(balanceKey, p.amount)
             .exec();
 
           const user = await g(`user:${p.uid}`);

@@ -34,12 +34,13 @@ export const pick = (O, K) =>
 export const bip21 = (address, { amount, memo, tip, type }) => {
   if (!(amount || memo)) return address;
 
-  const network = { liquid: "liquidnetwork", bitcoin: "bitcoin" }[type];
+  const base = getBaseType(type);
+  const network = { liquid: "liquidnetwork", bitcoin: "bitcoin" }[base];
   const url = new URLSearchParams();
 
   if (amount) {
     url.append("amount", btc(amount + tip).toFixed(8));
-    if (type === "liquid") url.append("assetid", config.liquid.btc);
+    if (base === "liquid") url.append("assetid", getAssetIdForType(type));
   }
 
   if (memo) url.append("message", memo);
@@ -182,3 +183,29 @@ export const fields = [
   "username",
   "website",
 ];
+
+// ---- Asset/ticker helpers for Liquid tokens ----
+
+export const isLiquidType = (type) => typeof type === "string" && type.startsWith("liquid");
+
+export const isLiquidTokenType = (type) => typeof type === "string" && type.startsWith("liquid:");
+
+export const getBaseType = (type) => (isLiquidType(type) ? "liquid" : type);
+
+export const getTicker = (type) => (isLiquidTokenType(type) ? type.split(":")[1]?.toLowerCase() : undefined);
+
+export const getAssetIdForType = (type, cfg = config) => {
+  if (!isLiquidType(type)) return undefined;
+  const ticker = getTicker(type);
+  if (!ticker) return cfg.liquid.btc;
+  return cfg.liquid.assets?.[ticker] || cfg.liquid.btc;
+};
+
+export const tokensEnabled = () => config.liquid?.network === "mainnet";
+
+export const getFeeRateForType = (baseType) => {
+  const f = config.fee;
+  if (typeof f === "number") return f;
+  if (f && typeof f === "object") return f[baseType] ?? 0;
+  return 0;
+};

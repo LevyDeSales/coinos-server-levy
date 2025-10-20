@@ -20,6 +20,12 @@ import {
   sats,
   sleep,
   t,
+  getBaseType,
+  isLiquidTokenType,
+  isLiquidType,
+  getAssetIdForType,
+  tokensEnabled,
+  getFeeRateForType,
 } from "$lib/utils";
 import { callWebhook } from "$lib/webhooks";
 import rpc from "@coinos/rpc";
@@ -57,7 +63,7 @@ export const debit = async ({
     user?.username?.toLowerCase().trim(),
   );
 
-  const serverLimit = await g(`${type}:limit`);
+  const serverLimit = await g(`${getBaseType(type)}:limit`);
   const userLimit = await g("limit");
   const frozen =
     (await g("hardfreeze")) ||
@@ -83,7 +89,17 @@ export const debit = async ({
   if (!aid) aid = uid;
 
   const rates = await g("rates");
-  if (!rate) rate = rates[currency];
+  if (!rate) {
+    if (typeof type === "string" && type.startsWith("liquid:")) {
+      const fxObj = (await g("fx")) || {};
+      const fx = fxObj.fx || {};
+      const ticker = type.split(":")[1];
+      if (ticker === "usdt") rate = fx[currency] || 1;
+      else rate = 0;
+    } else {
+      rate = rates[currency];
+    }
+  }
 
   const invoice = await getInvoice(hash);
   let iid;
@@ -110,32 +126,76 @@ export const debit = async ({
 
   if (!amount || amount < 0) fail("Amount must be greater than zero");
 
-  let creditType = type;
+  let creditType = getBaseType(type);
   if (creditType === PaymentType.bolt12) creditType = PaymentType.lightning;
-  let ourfee: any = [
-    PaymentType.bitcoin,
-    PaymentType.liquid,
-    PaymentType.lightning,
-  ].includes(type)
-    ? Math.round((amount + fee + tip) * config.fee[creditType])
-    : 0;
+  let ourfee: any = 0;
+  if ([PaymentType.bitcoin, PaymentType.liquid, PaymentType.lightning].includes(creditType as any)) {
+    const fr = getFeeRateForType(creditType);
+    ourfee = Math.round((amount + fee + (tip || 0)) * fr);
+  }
 
   if (aid !== uid) ourfee = 0;
   const frozenBalance =
     !blacklisted || whitelisted ? 0 : await ga(`balance:${uid}`);
 
-  ourfee = await db.debit(
-    `balance:${aid}`,
-    `credit:${creditType}:${aid !== uid ? 0 : uid}`,
-    t(user).insufficientFunds,
-    amount || 0,
-    tip || 0,
-    fee || 0,
-    ourfee || 0,
-    frozenBalance || 0,
-  );
+  // Tokenized Liquid flow: debit L-BTC fee from legacy balance and token from asset-specific balance
+  if (isLiquidTokenType(type)) {
+    if (!tokensEnabled()) fail("Tokens desativados fora de mainnet");
+    const assetId = getAssetIdForType(type);
 
-  if (ourfee.err) fail(ourfee.err);
+    // 1) Debita a fee em L-BTC do saldo legado do usuário
+    if (fee > 0) {
+      const feeDebit: any = await db.debit(
+        `balance:${aid}`,
+        `credit:liquid:${aid !== uid ? 0 : uid}`,
+        t(user).insufficientFunds,
+        0,
+        0,
+        fee || 0,
+        0,
+        frozenBalance || 0,
+      );
+      if (feeDebit.err) fail(feeDebit.err);
+    }
+
+    // 2) Debita o token do saldo por asset
+    const fr = getFeeRateForType("liquid");
+    let tokenOurfee = Math.round((amount + (tip || 0)) * fr);
+    if (aid !== uid) tokenOurfee = 0;
+
+    const tokenDebit: any = await db.debit(
+      `balance:${assetId}:${aid}`,
+      `credit:liquid:${aid !== uid ? 0 : uid}`,
+      t(user).insufficientFunds,
+      amount || 0,
+      tip || 0,
+      0,
+      tokenOurfee || 0,
+      0,
+    );
+
+    if (tokenDebit.err) {
+      // Reverte fee de L-BTC debitada
+      if (fee > 0) await db.incrBy(`balance:${aid}`, fee);
+      fail(tokenDebit.err);
+    }
+
+    ourfee = tokenDebit; // registrar ourfee efetivo do token no Payment
+  } else {
+    // Fluxo legado (BTC, L-BTC e LN): um único débito do saldo legado
+    ourfee = await db.debit(
+      `balance:${aid}`,
+      `credit:${creditType}:${aid !== uid ? 0 : uid}`,
+      t(user).insufficientFunds,
+      amount || 0,
+      tip || 0,
+      fee || 0,
+      ourfee || 0,
+      frozenBalance || 0,
+    );
+
+    if (ourfee.err) fail(ourfee.err);
+  }
 
   const id = v4();
   const p = {
@@ -208,10 +268,19 @@ export const credit = async ({
   const { id: uid, currency } = user;
 
   const rates = await g("rates");
+  const fxObj = (await g("fx")) || {};
+  const fx = fxObj.fx || {};
   let rate = rates[currency];
 
   if (!rate) await sleep(1000);
   rate = rates[currency];
+
+  // Para tokens: USDT usa USD, outros tokens sem preço conhecido rate=0
+  if (typeof type === "string" && type.startsWith("liquid:")) {
+    const ticker = type.split(":")[1];
+    if (ticker === "usdt") rate = fx[currency] || 1;
+    else rate = 0;
+  }
 
   const equivalentRate = inv.rate * (rates[currency] / rates[inv.currency]);
 
@@ -242,7 +311,7 @@ export const credit = async ({
     items: undefined,
   };
 
-  if ([PaymentType.bitcoin, PaymentType.liquid].includes(type))
+  if ([PaymentType.bitcoin, PaymentType.liquid].includes(type) || (typeof type === "string" && type.startsWith("liquid:")))
     inv.pending += amount;
   else {
     inv.received += amount;
@@ -251,7 +320,7 @@ export const credit = async ({
   }
 
   let balanceKey = "balance";
-  if ([PaymentType.bitcoin, PaymentType.liquid].includes(type)) {
+  if ([PaymentType.bitcoin, PaymentType.liquid].includes(type) || (typeof type === "string" && type.startsWith("liquid:"))) {
     const [txid, vout] = ref.split(":").slice(-2);
     p.confirmed = false;
     balanceKey = "pending";
@@ -274,12 +343,23 @@ export const credit = async ({
       Math.round(amount * config.fee[creditType]),
     );
 
-  m.set(`invoice:${inv.id}`, JSON.stringify(inv))
-    .set(`payment:${p.id}`, JSON.stringify(p))
-    .lPush(`${aid || uid}:payments`, p.id)
-    .incrBy(`${balanceKey}:${aid || uid}`, amount)
-    .set(`${aid || uid}:payments:last`, p.created)
-    .exec();
+  // Escrita de saldo por asset quando for token
+  if (typeof type === "string" && type.startsWith("liquid:")) {
+    const assetId = config.liquid.assets?.[type.split(":")[1]] || config.liquid.btc;
+    m.set(`invoice:${inv.id}`, JSON.stringify(inv))
+      .set(`payment:${p.id}`, JSON.stringify(p))
+      .lPush(`${aid || uid}:payments`, p.id)
+      .incrBy(`${balanceKey}:${assetId}:${aid || uid}`, amount)
+      .set(`${aid || uid}:payments:last`, p.created)
+      .exec();
+  } else {
+    m.set(`invoice:${inv.id}`, JSON.stringify(inv))
+      .set(`payment:${p.id}`, JSON.stringify(p))
+      .lPush(`${aid || uid}:payments`, p.id)
+      .incrBy(`${balanceKey}:${aid || uid}`, amount)
+      .set(`${aid || uid}:payments:last`, p.created)
+      .exec();
+  }
 
   if (inv.items?.length) {
     formatReceipt(inv.items, inv.currency);
@@ -384,7 +464,7 @@ export const decode = async (hex) => {
 
 const inflight = {};
 export const sendOnchain = async (params) => {
-  let { aid, hex, rate, user, signed } = params;
+  let { aid, hex, rate, user, signed, type: reqType } = params;
   if (!aid) aid = user.id;
   if (!hex) ({ hex } = await build(params));
 
@@ -416,23 +496,35 @@ export const sendOnchain = async (params) => {
     let change = 0;
 
     if (type === PaymentType.liquid) {
+      const assetId = isLiquidTokenType(reqType)
+        ? getAssetIdForType(reqType)
+        : config.liquid.btc;
+
+      let totalForAsset = 0;
+      let changeForAsset = 0;
       for (const {
         asset,
         scriptPubKey: { address, type },
         value,
       } of tx.vout) {
-        if (asset !== config.liquid.btc) fail("only L-BTC supported");
-        if (type === "fee") fee = sats(value);
-        else {
-          total += sats(value);
+        if (asset === config.liquid.btc && type === "fee") {
+          fee = sats(value);
+          continue;
+        }
 
-          if (address) {
-            if ((await node.getAddressInfo(address)).ismine) {
-              change += sats(value);
-            }
+        // Somente conta valores do asset alvo (L-BTC ou token)
+        if (asset !== assetId) continue;
+
+        totalForAsset += sats(value);
+
+        if (address) {
+          if ((await node.getAddressInfo(address)).ismine) {
+            changeForAsset += sats(value);
           }
         }
       }
+      total = totalForAsset;
+      change = changeForAsset;
     } else {
       let totalIn = 0;
       for await (const { txid, vout } of tx.vin) {
@@ -638,27 +730,30 @@ export const build = async ({
   aid,
   amount,
   address,
+  type: reqType,
   feeRate,
   subtract,
   user,
 }) => {
-  const type = await getAddressType(address);
+  const chainType = await getAddressType(address);
   if (!aid) aid = user.id;
   const node =
-    aid === user.id ? rpc(config[type]) : rpc({ ...config[type], wallet: aid });
+    aid === user.id
+      ? rpc(config[chainType])
+      : rpc({ ...config[chainType], wallet: aid });
 
   amount = parseInt(amount);
   if (amount < 0) fail("invalid amount");
 
   const fees: any =
-    type === PaymentType.liquid
+    chainType === PaymentType.liquid
       ? { fastestFee: 0.1, halfHourFee: 0.1, hourFee: 0.1 }
-      : await fetch(`${api[type]}/fees/recommended`).then((r) => r.json());
+      : await fetch(`${api[chainType]}/fees/recommended`).then((r) => r.json());
 
   fees.hourFee = fees.halfHourFee;
   fees.halfHourFee = fees.fastestFee;
 
-  if (type === PaymentType.bitcoin) {
+  if (chainType === PaymentType.bitcoin) {
     fees.fastestFee = Math.round(fees.fastestFee * 1.1);
     if (fees.fastestFee === fees.halfHourFee) fees.fastestFee++;
     if (fees.hourFee === fees.halfHourFee) fees.hourFee--;
@@ -674,8 +769,12 @@ export const build = async ({
 
   let outs = [{ [address]: btc(amount) }];
 
-  if (type === PaymentType.liquid)
-    outs = outs.map((o) => ({ ...o, asset: config.liquid.btc }));
+  if (chainType === PaymentType.liquid) {
+    const assetId = isLiquidTokenType(reqType)
+      ? getAssetIdForType(reqType)
+      : config.liquid.btc;
+    outs = outs.map((o) => ({ ...o, asset: assetId }));
+  }
 
   let raw = await node.createRawTransaction([], outs, 0, replaceable);
 
@@ -696,7 +795,7 @@ export const build = async ({
   }
 
   const balance = await g(`balance:${aid}`);
-  let ourfee = Math.round(amount * config.fee[type]);
+  let ourfee = Math.round(amount * getFeeRateForType(chainType));
   const credit = await g(`credit:${type}:${aid}`);
   const covered = Math.min(credit, ourfee);
   ourfee -= covered;

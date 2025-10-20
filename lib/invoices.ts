@@ -3,7 +3,18 @@ import { db, g, s } from "$lib/db";
 import { request } from "$lib/ecash";
 import ln from "$lib/ln";
 import { emit } from "$lib/sockets";
-import { SATS, bip21, fail, getInvoice, getUser } from "$lib/utils";
+import {
+  SATS,
+  bip21,
+  fail,
+  getInvoice,
+  getUser,
+  getBaseType,
+  getAssetIdForType,
+  isLiquidType,
+  isLiquidTokenType,
+  tokensEnabled,
+} from "$lib/utils";
 import rpc from "@coinos/rpc";
 import { v4 } from "uuid";
 
@@ -49,8 +60,18 @@ export const generate = async ({ invoice, user }) => {
   aid = account.id;
 
   const rates = await g("rates");
+  const fxObj = (await g("fx")) || {};
+  const fx = fxObj.fx || {};
   if (!currency) currency = user.currency;
-  if (!rate) rate = rates[currency];
+  if (!rate) {
+    if (isLiquidTokenType(type)) {
+      const ticker = type.split(":")[1];
+      if (ticker === "usdt") rate = fx[currency] || 1; // 1 USD ~= 1 USDT
+      else rate = 0; // sem preço conhecido
+    } else {
+      rate = rates[currency];
+    }
+  }
   if (fiat) amount = Math.round((SATS * fiat) / rate);
   if (amount < 0) fail("invalid amount");
   if (tip < 0) fail("invalid tip");
@@ -58,6 +79,10 @@ export const generate = async ({ invoice, user }) => {
   if (memo && memo.length > 5000) fail("memo too long");
 
   if (!id) id = v4();
+
+  if (isLiquidTokenType(type) && !tokensEnabled()) {
+    fail("Tokens desativados fora de mainnet");
+  }
 
   let hash;
   let text;
@@ -120,7 +145,7 @@ export const generate = async ({ invoice, user }) => {
     address_type ||= "bech32";
     hash = await bc.getNewAddress({ address_type });
     text = bip21(hash, invoice);
-  } else if (type === PaymentType.liquid) {
+  } else if (isLiquidType(type)) {
     address_type ||= "blech32";
     hash = await lq.getNewAddress({ address_type });
     text = bip21(hash, invoice);
@@ -161,7 +186,7 @@ export const generate = async ({ invoice, user }) => {
     webhook,
   };
 
-  if (type === "liquid") {
+  if (isLiquidType(type)) {
     const { unconfidential } = await lq.getAddressInfo(hash);
     await s(`invoice:${unconfidential}`, id);
   }
